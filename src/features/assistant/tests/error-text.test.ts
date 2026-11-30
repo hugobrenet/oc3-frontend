@@ -10,6 +10,10 @@ describe("the failures of the assistant, in words", () => {
       "The AI agent cannot be reached. Try again later.",
     ],
     [new AssistantError("conversation_quota", 409), "Your conversation quota is reached"],
+    [
+      new AssistantError("too_many_user_requests", 429),
+      "Your other conversations already run as many turns as the assistant allows",
+    ],
     [new AssistantError("feedback_disabled", 403), "Feedback is turned off on this assistant."],
     [new AssistantError("http_error", 410), "This conversation has expired."],
     [new AssistantError("http_error", 418), "The assistant refused the request."],

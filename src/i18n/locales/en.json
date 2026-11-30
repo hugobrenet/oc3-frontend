@@ -4538,6 +4538,8 @@
       "search": "Search the conversations",
       "noMatch": "No conversation matches.",
       "delete": "Delete the conversation {{title}}",
+      "running": "Turn running",
+      "waiting": "Action awaiting your decision",
       "groups": {
         "today": "Today",
         "yesterday": "Yesterday",
@@ -4798,6 +4800,7 @@
       "unknown": "The request to the assistant failed. It was not retried.",
       "refused": "The assistant refused the request.",
       "codes": {
+        "too_many_user_requests": "Your other conversations already run as many turns as the assistant allows: wait for one to end, then try again.",
         "assistant_disabled": "The AI assistant is not configured on this collector.",
         "assistant_token_unavailable": "Your single sign-on session no longer holds an access token: sign out and sign in again.",
         "assistant_forbidden": "The assistant cannot be used while impersonating another user.",

@@ -5,6 +5,7 @@ import { Markdown } from "@/components/ui/Markdown";
 import { Modal } from "@/components/ui/Modal";
 import { SearchBox } from "@/components/ui/SearchBox";
 import {
+  AlertTriangleIcon,
   InfoIcon,
   PencilIcon,
   PlusIcon,
@@ -98,6 +99,9 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
   const [toolsOpen, setToolsOpen] = useState(false);
   // The conversation the delete dialog asks about.
   const [deleting, setDeleting] = useState<Conversation | null>(null);
+  // Whether the deletion was asked since the dialog opened: the error of a
+  // former attempt is not told again.
+  const [deleteAsked, setDeleteAsked] = useState(false);
   // The title edited in place of the heading, while renaming; set once saved or
   // canceled, so that the blur that follows does nothing more.
   const [title, setTitle] = useState("");
@@ -134,11 +138,11 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
     const previous = shownConversation.current;
     if (previous === conversationKey) return;
     shownConversation.current = conversationKey;
-    if (chat.pending === "turn" && previous === "") return;
+    if (chat.pending === "turn" && chat.fresh && previous === "") return;
     setDialog("");
     setTitle("");
     setRenaming(false);
-  }, [conversationKey, chat.pending, chat.historyReady]);
+  }, [conversationKey, chat.pending, chat.fresh, chat.historyReady]);
 
   // A question another page opened the assistant with, asked of the chat once,
   // when the view mounts: the composer puts it in the message box of a new
@@ -185,6 +189,7 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
   }
 
   async function confirmDialog() {
+    setDeleteAsked(true);
     const result = await chat.deleteConversation(deleting?.id);
     if (result !== undefined) setDialog("");
   }
@@ -206,7 +211,11 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
       void chat.renameConversation(next);
   }
 
-  const dialogBusy = busy;
+  // The deletion asked, of whichever conversation: its operation and its error,
+  // told once asked since the dialog opened.
+  const deletion =
+    deleting !== null ? chat.threadOf(deleting.id) : { pending: "" as const, error: null };
+  const dialogBusy = deletion.pending !== "";
   const time = dateTimeFormat({ hour: "2-digit", minute: "2-digit" });
   const empty = chat.messages.length === 0 && chat.historyReady && chat.pending !== "resuming";
 
@@ -230,7 +239,7 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
           </h2>
           <button
             type="button"
-            disabled={busy}
+            disabled={chat.listPending !== ""}
             onClick={() => {
               panel.fold();
               chat.startConversation();
@@ -248,12 +257,12 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
               className="w-full"
             />
           )}
-          {chat.pending === "loading" && (
+          {chat.listPending === "loading" && (
             <p role="status" className="px-2 text-ink-muted">
               {t("assistant.conversations.loading")}
             </p>
           )}
-          {chat.conversations.length === 0 && !busy && (
+          {chat.conversations.length === 0 && chat.listPending === "" && (
             <p className="px-2 text-ink-muted">{t("assistant.conversations.empty")}</p>
           )}
           {chat.conversations.length > 0 && groups.length === 0 && (
@@ -273,39 +282,72 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
                 aria-labelledby={`${CONVERSATIONS_PANEL}-${group.key}`}
                 className="flex flex-col gap-0.5"
               >
-                {group.items.map((conversation) => (
-                  <li key={conversation.id} className="flex items-start gap-1">
-                    <button
-                      type="button"
-                      aria-current={conversation.id === chat.conversation?.id ? "true" : undefined}
-                      disabled={busy}
-                      onClick={() => {
-                        panel.fold();
-                        void chat.resumeConversation(conversation.id);
-                      }}
-                      className="flex min-w-0 flex-1 flex-col items-start rounded-(--radius-control) px-2 py-1.5 text-left hover:bg-surface-sunken disabled:opacity-60 aria-[current=true]:bg-accent-soft"
-                    >
-                      <span className="w-full [overflow-wrap:anywhere]">
-                        {titleOf(conversation)}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={t("assistant.conversations.delete", {
-                        title: titleOf(conversation),
-                      })}
-                      title={t("assistant.conversations.delete", { title: titleOf(conversation) })}
-                      disabled={busy}
-                      onClick={() => {
-                        setDeleting(conversation);
-                        setDialog("delete");
-                      }}
-                      className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-(--radius-control) text-ink-muted hover:bg-surface-sunken hover:text-state-down disabled:opacity-60"
-                    >
-                      <TrashIcon className="h-3.5 w-3.5" />
-                    </button>
-                  </li>
-                ))}
+                {group.items.map((conversation) => {
+                  // A turn running in it, or an action waiting: the others stay
+                  // open meanwhile.
+                  const activity = chat.activity[conversation.id];
+                  const own = chat.threadOf(conversation.id);
+                  return (
+                    <li key={conversation.id} className="flex items-start gap-1">
+                      <button
+                        type="button"
+                        aria-current={
+                          conversation.id === chat.conversation?.id ? "true" : undefined
+                        }
+                        disabled={own.pending === "resuming" || own.pending === "deleting"}
+                        onClick={() => {
+                          panel.fold();
+                          void chat.resumeConversation(conversation.id);
+                        }}
+                        className="flex min-w-0 flex-1 items-start gap-1.5 rounded-(--radius-control) px-2 py-1.5 text-left hover:bg-surface-sunken disabled:opacity-60 aria-[current=true]:bg-accent-soft"
+                      >
+                        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                          {titleOf(conversation)}
+                        </span>
+                        {activity === "answering" && (
+                          <span
+                            title={t("assistant.conversations.running")}
+                            className="mt-1 inline-flex shrink-0"
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="h-2 w-2 animate-pulse rounded-full bg-accent motion-reduce:animate-none"
+                            />
+                            <span className="sr-only">{` — ${t("assistant.conversations.running")}`}</span>
+                          </span>
+                        )}
+                        {activity === "waiting" && (
+                          <span
+                            title={t("assistant.conversations.waiting")}
+                            className="mt-0.5 inline-flex shrink-0 text-state-warn"
+                          >
+                            <AlertTriangleIcon aria-hidden="true" className="h-3 w-3" />
+                            <span className="sr-only">{` — ${t("assistant.conversations.waiting")}`}</span>
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={t("assistant.conversations.delete", {
+                          title: titleOf(conversation),
+                        })}
+                        title={t("assistant.conversations.delete", {
+                          title: titleOf(conversation),
+                        })}
+                        // Not under the turn that runs in it.
+                        disabled={activity === "answering" || own.pending !== ""}
+                        onClick={() => {
+                          setDeleting(conversation);
+                          setDeleteAsked(false);
+                          setDialog("delete");
+                        }}
+                        className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-(--radius-control) text-ink-muted hover:bg-surface-sunken hover:text-state-down disabled:opacity-60"
+                      >
+                        <TrashIcon className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           ))}
@@ -404,7 +446,7 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
             {!panel.open && (
               <button
                 type="button"
-                disabled={busy}
+                disabled={chat.listPending !== ""}
                 onClick={chat.startConversation}
                 className={`${SMALL_BUTTON} flex items-center gap-1`}
               >
@@ -523,9 +565,9 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
                 title: deleting !== null ? titleOf(deleting) : "",
               })}
             </p>
-            {chat.error !== null && (
+            {deleteAsked && deletion.error !== null && (
               <p role="alert" className="text-state-down">
-                ■ {errorText(t, chat.error)}
+                ■ {errorText(t, deletion.error)}
               </p>
             )}
             <div className="flex justify-end gap-2">
@@ -541,7 +583,9 @@ function AssistantView({ client, initialPrompt, onPromptTaken }: AssistantProps)
               </button>
               <button
                 type="button"
-                disabled={dialogBusy}
+                disabled={
+                  dialogBusy || (deleting !== null && chat.activity[deleting.id] === "answering")
+                }
                 onClick={() => {
                   void confirmDialog();
                 }}

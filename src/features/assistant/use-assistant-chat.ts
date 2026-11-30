@@ -133,12 +133,16 @@ function lastModelOf(messages: readonly StoredMessage[]): string | null {
   return last;
 }
 
-interface ChatState {
-  conversations: Conversation[];
+/**
+ * What one conversation holds: its thread, the operation it runs, the call it
+ * waits on, its feedback, its model and its message queued. Each conversation
+ * has its own: a turn streams into its own while the user reads another.
+ */
+interface ThreadState {
   conversation: Conversation | null;
   messages: ChatMessage[];
   resumed: boolean;
-  /** The history of the conversation shown is read: a turn may start. */
+  /** The history of the conversation is read: a turn may start. */
   historyReady: boolean;
   /** The page of the history before the oldest shown, empty when there is none. */
   historyCursor: string;
@@ -151,10 +155,25 @@ interface ChatState {
   confirmation: ChatConfirmation | null;
   /** The feedback of the user per turn ID. */
   ratings: Record<string, Rating>;
+  /** The model chosen in it, or of its last turn. */
+  modelId: string | null;
+  /** The message the user queued in it, sent once a run of it ends normally. */
+  queued: Omit<Queued, "conversationId"> | null;
+  /** Created by the turn that runs in it, its first. */
+  fresh: boolean;
+  /**
+   * A turn of it ended out of sight on a failure or a stop: kept as it is until
+   * shown, the agent storing no such turn.
+   */
+  unseen: boolean;
 }
 
-const emptyState = (): ChatState => ({
-  conversations: [],
+/** The view of one conversation an operation changes: its thread, and the list. */
+interface ChatState extends ThreadState {
+  conversations: Conversation[];
+}
+
+const emptyThread = (): ThreadState => ({
   conversation: null,
   messages: [],
   resumed: false,
@@ -166,10 +185,65 @@ const emptyState = (): ChatState => ({
   notice: "",
   confirmation: null,
   ratings: {},
+  modelId: null,
+  queued: null,
+  fresh: false,
+  unseen: false,
 });
 
-/** The state the chat starts from: loading, as it reads its conversations next. */
-const startingState = (): ChatState => ({ ...emptyState(), pending: "loading" });
+const pickThread = (view: ChatState): ThreadState => ({
+  conversation: view.conversation,
+  messages: view.messages,
+  resumed: view.resumed,
+  historyReady: view.historyReady,
+  historyCursor: view.historyCursor,
+  partial: view.partial,
+  pending: view.pending,
+  error: view.error,
+  notice: view.notice,
+  confirmation: view.confirmation,
+  ratings: view.ratings,
+  modelId: view.modelId,
+  queued: view.queued,
+  fresh: view.fresh,
+  unseen: view.unseen,
+});
+
+/** The key of the conversation not created yet: the first message sent creates it. */
+const NEW = "";
+/** The key of the list read, an operation of no conversation. */
+const LIST = "#list";
+
+/** The chat: the list, the conversation on display, and the conversations held. */
+interface Chat {
+  conversations: Conversation[];
+  selected: string;
+  threads: Record<string, ThreadState>;
+}
+
+/** The chat it starts as: loading, as it reads its conversations next. */
+const startingChat = (): Chat => ({
+  conversations: [],
+  selected: NEW,
+  threads: { [NEW]: emptyThread(), [LIST]: { ...emptyThread(), pending: "loading" } },
+});
+
+/** Applies a change to the view of one conversation; one gone is not made again unless `create`. */
+function changeThread(
+  chat: Chat,
+  key: string,
+  change: (view: ChatState) => ChatState,
+  create = true,
+): Chat {
+  const thread = chat.threads[key] ?? (create ? emptyThread() : undefined);
+  if (thread === undefined) return chat;
+  const next = change({ ...thread, conversations: chat.conversations });
+  return {
+    ...chat,
+    conversations: next.conversations,
+    threads: { ...chat.threads, [key]: pickThread(next) },
+  };
+}
 
 /** The fields of the state that belong to the conversation shown, for none. */
 const noConversation = {
@@ -563,22 +637,40 @@ function applySnapshot(
 interface Operation {
   controller: AbortController;
   epoch: number;
+  /** The conversation it is of, the one a first turn created once it is. */
+  key: string;
+  /** The key it started under: a view not rendered again since still finds it by it. */
+  origin: string;
+  kind: Pending;
 }
 
 type Update = (change: (previous: ChatState) => ChatState) => void;
+type Commit = (change: (previous: Chat) => Chat) => void;
+
+interface OperationContext {
+  signal: AbortSignal;
+  /** Changes the view of the conversation of the operation. */
+  update: Update;
+  /** Changes the whole chat. */
+  commit: Commit;
+  /** Goes on under the conversation a first turn created. */
+  rekey: (to: string) => void;
+}
 
 /**
- * The conversations of the user with the assistant, the one shown, and the turn
+ * The conversations of the user with the assistant, the one shown, and the turns
  * running. Only the list, the capabilities of the agent, which tell whether the
  * answers take a feedback and the runs choose their model, and the models it
- * offers then, are read by themselves: a conversation starts,
- * and a turn runs, on an action of the user only. One operation runs at a time; leaving the
- * page stops it, and what it gives late is dropped.
+ * offers then, are read by themselves: a conversation starts, and a turn runs,
+ * on an action of the user only. Each conversation holds its own thread and runs
+ * one operation at a time: a turn goes on in one while the user reads, or runs a
+ * turn in, another. Leaving the page stops them, and what they give late is
+ * dropped.
  *
- * A message the user sends while a turn runs, or while a call waits for a
- * decision, is queued: one at most, in memory only, sent once a run of its
- * conversation ends normally, never after a stop, a failure, or on a
- * confirmation.
+ * A message the user sends while a turn runs in its conversation, or while a
+ * call waits there for a decision, is queued there: one at most, in memory only,
+ * sent once a run of its conversation ends normally, never after a stop, a
+ * failure, or on a confirmation.
  *
  * A prompt goes with the context of the interface `interfaceContext` reads (the
  * page under the dock), when it is sent, or when it was queued.
@@ -591,19 +683,19 @@ export function useAssistantChat(
 ) {
   // The chat starts as loading, as it reads its conversations once mounted and
   // enabled: nothing shows it ready, empty, before they are read.
-  const [state, setState] = useState(startingState);
-  // The queued message, and its copy read after an await.
-  const [queued, setQueuedState] = useState<Queued | null>(null);
-  const queuedRef = useRef<Queued | null>(null);
-  const setQueued = useCallback((value: Queued | null) => {
-    queuedRef.current = value;
-    setQueuedState(value);
-  }, []);
-  // The conversation whose run just ended normally, which releases the queue.
-  const [release, setRelease] = useState<{ conversationId: string } | null>(null);
+  const [state, setState] = useState(startingChat);
+  // The conversations whose run just ended normally, which release their queue.
+  const [releases, setReleases] = useState<string[]>([]);
+  const releaseIn = (id: string) => {
+    setReleases((previous) => (previous.includes(id) ? previous : [...previous, id]));
+  };
   const epoch = useRef(0);
-  const active = useRef<Operation | null>(null);
+  // The operations running, by the key of their conversation: one each.
+  const active = useRef(new Map<string, Operation>());
   const nextId = useRef(0);
+  // The turns that ended, counted, and whether one failed since no turn ran.
+  const [ended, setEnded] = useState({ count: 0, failed: false });
+  const failedSinceRest = useRef(false);
   // Feedback requests run beside the turns, and stop with the page.
   const feedbackRequests = useRef(new Set<AbortController>());
   // Whether the agent takes the feedback of the client and the identity: true
@@ -750,38 +842,26 @@ export function useAssistantChat(
     skillsOffered && skillsOwn && skills.list !== null && skills.list.length > 0
       ? skills.list
       : null;
-  // The model chosen, by its ID: the choice of the user or the model of the
-  // conversation opened, else the last choice of the user the browser keeps,
-  // read once, else the default. An ID the list no longer holds, or that the
-  // user cannot run on, is passed over. A new conversation, or one that names
-  // no model, starts from the choice kept.
-  const [choice, setChoice] = useState<{ identity: string; id: string | null }>({
-    identity,
-    id: null,
-  });
+  // The model of a conversation, by its ID: the one chosen in it or of its last
+  // turn, else the last choice of the user the browser keeps, read once, else
+  // the default. An ID the list no longer holds, or that the user cannot run on,
+  // is passed over. A new conversation, or one that names no model, starts from
+  // the choice kept. Each conversation holds its own: one read out of sight does
+  // not change the one on display.
   const [kept, setKept] = useState(readModelChoice);
   const offered = (id: string | null | undefined): id is string =>
     typeof id === "string" &&
     modelList !== null &&
     modelList.some((item) => item.id === id && item.ready);
-  const forgetConversationModel = () => {
-    setChoice({ identity, id: null });
-  };
-  let model: string | null = null;
-  if (modelList !== null) {
-    if (choice.identity === identity && offered(choice.id)) model = choice.id;
-    else if (offered(kept)) model = kept;
-    else
-      model =
-        modelList.find((item) => item.default && item.ready)?.id ??
-        modelList.find((item) => item.ready)?.id ??
-        null;
-  }
-  const selectModel = (id: string) => {
-    if (!offered(id)) return;
-    keepModelChoice(id);
-    setKept(id);
-    setChoice({ identity, id });
+  const modelOf = (thread: ThreadState | undefined): string | null => {
+    if (modelList === null) return null;
+    if (offered(thread?.modelId)) return thread.modelId;
+    if (offered(kept)) return kept;
+    return (
+      modelList.find((item) => item.default && item.ready)?.id ??
+      modelList.find((item) => item.ready)?.id ??
+      null
+    );
   };
 
   // An action of the user reads again what could not be read.
@@ -796,125 +876,319 @@ export function useAssistantChat(
 
   const perform = useCallback(
     async <T>(
+      key: string,
       kind: Pending,
-      action: (context: { signal: AbortSignal; update: Update }) => Promise<T>,
+      action: (context: OperationContext) => Promise<T>,
     ): Promise<T | undefined> => {
-      if (active.current !== null) return undefined;
-      const operation: Operation = { controller: new AbortController(), epoch: epoch.current };
-      active.current = operation;
-      const current = () => operation.epoch === epoch.current && active.current === operation;
-      const update: Update = (change) => {
-        if (current() && !operation.controller.signal.aborted) setState(change);
+      if (active.current.has(key)) return undefined;
+      const operation: Operation = {
+        controller: new AbortController(),
+        epoch: epoch.current,
+        key,
+        origin: key,
+        kind,
       };
-      setState((previous) => ({ ...previous, pending: kind, error: null, notice: "" }));
+      active.current.set(key, operation);
+      const current = () =>
+        operation.epoch === epoch.current && active.current.get(operation.key) === operation;
+      const live = () => current() && !operation.controller.signal.aborted;
+      const commit: Commit = (change) => {
+        if (live()) setState(change);
+      };
+      // The key read now: the change goes to the conversation the operation is
+      // of when it is asked, React applying it later.
+      const update: Update = (change) => {
+        const at = operation.key;
+        commit((previous) => changeThread(previous, at, change));
+      };
+      const rekey = (to: string) => {
+        if (!live() || to === operation.key || active.current.has(to)) return;
+        const from = operation.key;
+        active.current.delete(from);
+        active.current.set(to, operation);
+        operation.key = to;
+        setState((previous) => {
+          const threads = { ...previous.threads, [to]: previous.threads[from] ?? emptyThread() };
+          delete threads[from];
+          if (from === NEW) threads[NEW] = emptyThread();
+          return {
+            ...previous,
+            threads,
+            selected: previous.selected === from ? to : previous.selected,
+          };
+        });
+      };
+      // An operation clears what the last ones told: the error of the list too,
+      // told in every conversation.
+      setState((previous) => {
+        let next = changeThread(previous, key, (view) => ({
+          ...view,
+          pending: kind,
+          error: null,
+          notice: "",
+        }));
+        const list = next.threads[LIST];
+        if (key !== LIST && list !== undefined && list.error !== null)
+          next = { ...next, threads: { ...next.threads, [LIST]: { ...list, error: null } } };
+        return next;
+      });
+      let failed = false;
       try {
-        const result = await action({ signal: operation.controller.signal, update });
-        return current() && !operation.controller.signal.aborted ? result : undefined;
+        const result = await action({ signal: operation.controller.signal, update, commit, rekey });
+        return live() ? result : undefined;
       } catch (error) {
         if (current()) {
           const stopped =
             operation.controller.signal.aborted ||
             (error instanceof DOMException && error.name === "AbortError");
-          setState((previous) => ({
-            ...previous,
-            error: stopped ? null : error,
-            notice: stopped ? "stopped" : "",
-            messages: previous.messages.map((message) =>
-              message.status !== "running"
-                ? message
-                : {
-                    ...message,
-                    status: stopped ? "stopped" : "failed",
-                    liveSince: null,
-                    steps: message.steps.map((step) =>
-                      step.status === "running" || step.status === "pending"
-                        ? { ...step, status: "interrupted" }
-                        : step,
-                    ),
-                  },
+          // A refusal of the turns of the user at their limit is no failure: the
+          // message is queued again, or the action still waits.
+          failed =
+            !stopped &&
+            !(error instanceof AssistantError && error.code === "too_many_user_requests");
+          const at = operation.key;
+          const turn = kind === "turn" || kind === "confirming";
+          setState((previous) =>
+            changeThread(
+              previous,
+              at,
+              (view) => ({
+                ...view,
+                // Kept until shown, ended out of sight.
+                unseen: view.unseen || (turn && previous.selected !== at),
+                error: stopped ? null : error,
+                notice: stopped ? "stopped" : "",
+                messages: view.messages.map((message) =>
+                  message.status !== "running"
+                    ? message
+                    : {
+                        ...message,
+                        status: stopped ? "stopped" : "failed",
+                        liveSince: null,
+                        steps: message.steps.map((step) =>
+                          step.status === "running" || step.status === "pending"
+                            ? { ...step, status: "interrupted" }
+                            : step,
+                        ),
+                      },
+                ),
+              }),
+              false,
             ),
-          }));
+          );
         }
         return undefined;
       } finally {
         if (current()) {
-          active.current = null;
-          setState((previous) => ({ ...previous, pending: "" }));
+          const at = operation.key;
+          active.current.delete(at);
+          setState((previous) =>
+            changeThread(previous, at, (view) => ({ ...view, pending: "" }), false),
+          );
+          if (kind === "turn" || kind === "confirming") {
+            // A failure is told once no turn runs, whatever ends after it.
+            if (failed) failedSinceRest.current = true;
+            const failedSince = failedSinceRest.current;
+            setEnded((previous) => ({ count: previous.count + 1, failed: failedSince }));
+            const answering = [...active.current.values()].some(
+              (running) => running.kind === "turn" || running.kind === "confirming",
+            );
+            if (!answering) failedSinceRest.current = false;
+          }
         }
       }
     },
     [],
   );
 
+  // Shows the conversation `key`: the ones left are dropped, but those running
+  // an operation, waiting on a call, holding a message queued or a turn that
+  // ended out of sight, and the one not created yet. The one shown is seen.
+  const prune = (chat: Chat, key: string): Chat => {
+    const threads: Record<string, ThreadState> = {};
+    for (const [held, thread] of Object.entries(chat.threads))
+      if (
+        held === key ||
+        held === NEW ||
+        held === LIST ||
+        active.current.has(held) ||
+        thread.confirmation !== null ||
+        thread.queued !== null ||
+        thread.unseen
+      )
+        threads[held] =
+          held === key && (thread.unseen || thread.fresh)
+            ? { ...thread, unseen: false, fresh: false }
+            : thread;
+    return { ...chat, selected: key, threads };
+  };
+  // A conversation being read and left is read no more.
+  const select = (key: string) => {
+    const leaving = state.selected;
+    const reading = leaving !== key ? active.current.get(leaving) : undefined;
+    if (reading?.kind === "resuming") reading.controller.abort();
+    setState((previous) => prune(previous, key));
+  };
+  // The conversation on display, as the chat holds it.
+  const shown = state.threads[state.selected] ?? emptyThread();
+  const model = modelOf(shown);
+  // Chosen, the model goes with the conversation on display, and is kept for
+  // the next ones.
+  const selectModel = (id: string) => {
+    if (!offered(id)) return;
+    keepModelChoice(id);
+    setKept(id);
+    setState((previous) =>
+      changeThread(previous, previous.selected, (view) => ({ ...view, modelId: id })),
+    );
+  };
+
   const refreshConversations = useCallback(
     () =>
-      perform("loading", async ({ signal, update }) => {
+      perform(LIST, "loading", async ({ signal, commit }) => {
         const conversations = await client.listConversations({ signal });
-        update((previous) => ({
+        commit((previous) => ({
           ...previous,
           conversations,
-          conversation:
-            conversations.find((item) => item.id === previous.conversation?.id) ??
-            previous.conversation,
+          threads: Object.fromEntries(
+            Object.entries(previous.threads).map(([key, thread]) => [
+              key,
+              thread.conversation === null
+                ? thread
+                : {
+                    ...thread,
+                    conversation:
+                      conversations.find((item) => item.id === thread.conversation?.id) ??
+                      thread.conversation,
+                  },
+            ]),
+          ),
         }));
       }),
     [client, perform],
   );
 
-  // Mounted, the list is read; left, the operation and the feedback requests
+  // Mounted, the list is read; left, the operations and the feedback requests
   // stop, and what they give late is dropped, the epoch having moved on. Not
   // enabled, nothing is read: the chat the application holds for all its pages
   // waits for the assistant to be opened once. Another identity, by a sign-in or
-  // an impersonation, stops the former one's operation the same way, and starts
-  // the chat afresh, its conversations, its queue and its pending action dropped.
+  // an impersonation, stops the former one's operations the same way, and starts
+  // the chat afresh, its conversations, its queues and its pending actions
+  // dropped.
   const shownIdentity = useRef(identity);
   useEffect(() => {
     if (shownIdentity.current !== identity) {
       shownIdentity.current = identity;
-      setState(startingState());
-      setQueued(null);
-      setRelease(null);
+      setState(startingChat());
+      setReleases([]);
+      failedSinceRest.current = false;
     }
     if (!enabled) return;
     const counter = epoch;
+    const operations = active.current;
     counter.current++;
     void refreshConversations();
     const requests = feedbackRequests.current;
     return () => {
       counter.current++;
-      active.current?.controller.abort();
-      active.current = null;
+      for (const operation of operations.values()) operation.controller.abort();
+      operations.clear();
       for (const controller of requests) controller.abort();
       requests.clear();
     };
-  }, [refreshConversations, enabled, identity, setQueued]);
+  }, [refreshConversations, enabled, identity]);
 
   /**
    * Shows no conversation: the next prompt starts one, so that no conversation
-   * is kept without a turn. Nothing goes to the agent until then.
+   * is kept without a turn. Nothing goes to the agent until then. A turn running
+   * in the conversation left goes on, out of sight.
    */
+  // The conversation not created yet shows as it is while its turn runs, or
+  // from another if its turn ended out of sight; else it starts again empty,
+  // also on display, such as after a first message whose conversation could
+  // not be created.
   const startConversation = () => {
-    if (active.current !== null) return;
-    forgetConversationModel();
-    setState((previous) => ({ ...previous, ...noConversation, error: null, notice: "" }));
+    if (active.current.has(NEW)) {
+      if (state.selected !== NEW) select(NEW);
+      return;
+    }
+    setState((previous) =>
+      prune(
+        previous.threads[NEW]?.unseen === true
+          ? previous
+          : { ...previous, threads: { ...previous.threads, [NEW]: emptyThread() } },
+        NEW,
+      ),
+    );
   };
 
   const resumeConversation = (id: string) => {
     retryCapabilities();
-    if (state.conversation?.id === id && !state.partial) return undefined;
+    const held = state.threads[id];
+    const onDisplay = state.selected === id;
+    if (onDisplay && held?.conversation?.id === id && !held.partial) return undefined;
+    // A conversation whose turn runs, or whose turn ended out of sight, shows as
+    // the chat holds it: read again, it would lose what its run streams, or the
+    // turn the agent did not store. One whose call waits is read again: the
+    // decision may have been taken elsewhere.
+    if (!onDisplay && held !== undefined && (active.current.has(id) || held.unseen)) {
+      select(id);
+      return undefined;
+    }
+    if (active.current.has(id)) return undefined;
+    // One whose call waits shows as the chat holds it, its question and the
+    // answer of its turn with it, which the history does not hold: only whether
+    // the same call still waits is read, the whole history when it changed.
+    const waiting = !onDisplay && held?.conversation?.id === id ? held.confirmation : null;
+    if (waiting !== null) {
+      select(id);
+      return perform(id, "resuming", async ({ signal, update }) => {
+        const { conversation, confirmation } = await client.getConversation(id, { signal });
+        if (signal.aborted) return undefined;
+        if (confirmation?.id === waiting.id) {
+          update((previous) => ({ ...previous, conversation }));
+          return conversation;
+        }
+        const page = await client.getMessages(id, { signal });
+        if (signal.aborted) return undefined;
+        update((previous) => ({
+          ...previous,
+          conversation,
+          messages: historyMessages(page.messages),
+          ratings: historyRatings(page.messages),
+          resumed: true,
+          historyReady: true,
+          historyCursor: page.nextCursor,
+          partial: false,
+          confirmation:
+            confirmation !== null
+              ? { ...confirmation, conversationId: conversation.id, assistantId: null }
+              : null,
+        }));
+        return conversation;
+      });
+    }
     // The conversation shown, read again whole, keeps the model chosen since.
-    const reread = state.conversation?.id === id;
-    return perform("resuming", async ({ signal, update }) => {
-      update((previous) => ({ ...previous, ...noConversation, historyReady: false }));
+    const reread = onDisplay && held?.conversation?.id === id;
+    select(id);
+    return perform(id, "resuming", async ({ signal, update }) => {
+      // The call waiting, if any, stays until the read answers.
+      update((previous) => ({
+        ...previous,
+        ...noConversation,
+        confirmation: previous.confirmation,
+        historyReady: false,
+      }));
       const { conversation, confirmation } = await client.getConversation(id, { signal });
       if (signal.aborted) return undefined;
       const page = await client.getMessages(id, { signal });
       if (signal.aborted) return undefined;
       // Another conversation goes on with the model of its last turn.
-      if (!reread) setChoice({ identity, id: lastModelOf(page.messages) });
       update((previous) => ({
         ...previous,
         conversation,
+        fresh: false,
+        modelId: reread ? previous.modelId : lastModelOf(page.messages),
         messages: historyMessages(page.messages),
         ratings: historyRatings(page.messages),
         resumed: true,
@@ -931,11 +1205,11 @@ export function useAssistantChat(
   };
 
   const loadOlderMessages = () => {
-    const conversation = state.conversation;
-    if (conversation === null || !state.historyReady || state.historyCursor === "")
+    const conversation = shown.conversation;
+    if (conversation === null || !shown.historyReady || shown.historyCursor === "")
       return undefined;
-    const before = state.historyCursor;
-    return perform("history", async ({ signal, update }) => {
+    const before = shown.historyCursor;
+    return perform(conversation.id, "history", async ({ signal, update }) => {
       const page = await client.getMessages(conversation.id, { before, signal });
       update((previous) => {
         // Every AG-UI ID held: an answer merged goes by its last one.
@@ -956,10 +1230,10 @@ export function useAssistantChat(
   };
 
   const renameConversation = (title: string) => {
-    const shown = state.conversation;
-    if (shown === null) return undefined;
-    return perform("renaming", async ({ signal, update }) => {
-      const conversation = await client.renameConversation(shown.id, title, { signal });
+    const conversationShown = shown.conversation;
+    if (conversationShown === null) return undefined;
+    return perform(conversationShown.id, "renaming", async ({ signal, update }) => {
+      const conversation = await client.renameConversation(conversationShown.id, title, { signal });
       update((previous) => ({
         ...previous,
         conversation:
@@ -972,38 +1246,58 @@ export function useAssistantChat(
     });
   };
 
-  /** Deletes a conversation, the one shown by default; another leaves the one shown as it is. */
-  const deleteConversation = (id = state.conversation?.id) => {
-    if (id === undefined) return undefined;
-    return perform("deleting", async ({ signal, update }) => {
+  /**
+   * Deletes a conversation, the one shown by default; another leaves the one
+   * shown as it is. One whose turn runs is not deleted under it.
+   */
+  const deleteConversation = (id = shown.conversation?.id) => {
+    if (id === undefined || active.current.has(id)) return undefined;
+    return perform(id, "deleting", async ({ signal, commit }) => {
       await client.deleteConversation(id, { signal });
-      // A message queued for it goes with it, and its model.
-      if (queuedRef.current?.conversationId === id) setQueued(null);
-      if (state.conversation?.id === id) forgetConversationModel();
-      update((previous) => ({
-        ...previous,
-        ...(previous.conversation?.id === id ? noConversation : {}),
-        conversations: previous.conversations.filter((item) => item.id !== id),
-      }));
+      // A message queued in it goes with it, and its model.
+      commit((previous) => {
+        const threads = { ...previous.threads };
+        delete threads[id];
+        const next = {
+          ...previous,
+          threads,
+          conversations: previous.conversations.filter((item) => item.id !== id),
+        };
+        if (previous.selected !== id) return next;
+        return {
+          ...next,
+          selected: NEW,
+          threads:
+            active.current.has(NEW) || threads[NEW]?.unseen === true
+              ? threads
+              : { ...threads, [NEW]: emptyThread() },
+        };
+      });
       return true;
     });
   };
 
   /** Gives, replaces (feedback) or withdraws (null) the feedback of the user on a turn of the conversation shown. */
   const rateTurn = async (turnId: string, feedback: FeedbackInput | null): Promise<boolean> => {
-    const conversationId = state.conversation?.id;
-    if (!feedbackEnabled || conversationId === undefined || state.ratings[turnId]?.pending === true)
+    const conversationId = shown.conversation?.id;
+    if (!feedbackEnabled || conversationId === undefined || shown.ratings[turnId]?.pending === true)
       return false;
     const requestEpoch = epoch.current;
     const controller = new AbortController();
     feedbackRequests.current.add(controller);
+    // The conversation rated, whichever is on display meanwhile.
     const setRating = (change: (rating: Rating | undefined) => Rating) => {
       setState((previous) =>
-        previous.conversation?.id === conversationId && epoch.current === requestEpoch
-          ? {
-              ...previous,
-              ratings: { ...previous.ratings, [turnId]: change(previous.ratings[turnId]) },
-            }
+        epoch.current === requestEpoch
+          ? changeThread(
+              previous,
+              conversationId,
+              (view) => ({
+                ...view,
+                ratings: { ...view.ratings, [turnId]: change(view.ratings[turnId]) },
+              }),
+              false,
+            )
           : previous,
       );
     };
@@ -1079,23 +1373,23 @@ export function useAssistantChat(
   };
 
   /**
-   * Answers the call the conversation waits on with a run that resumes it,
+   * Answers the call the conversation shown waits on with a run that resumes it,
    * streamed into the answer of its turn, or a new one after a reload.
    * `editedArgs`, with an approval of an editable call, are the arguments the
    * user edited, a full replacement of those of the call.
    */
   const decide = (approved: boolean, editedArgs?: Args) => {
-    const confirmation = state.confirmation;
+    const confirmation = shown.confirmation;
     if (
       confirmation === null ||
       (editedArgs !== undefined && (!approved || !confirmation.editable))
     )
       return undefined;
-    const held = heldMessages(state.messages);
-    let ended: string | null = null;
+    const held = heldMessages(shown.messages);
+    let endedIn: string | null = null;
     const existing = confirmation.assistantId;
-    const exists = existing !== null && state.messages.some((message) => message.id === existing);
-    return perform("confirming", async ({ signal, update }) => {
+    const exists = existing !== null && shown.messages.some((message) => message.id === existing);
+    return perform(confirmation.conversationId, "confirming", async ({ signal, update }) => {
       const answerId = exists && existing !== null ? existing : `local:${String(++nextId.current)}`;
       update((previous) => ({
         ...previous,
@@ -1107,6 +1401,12 @@ export function useAssistantChat(
           : [...previous.messages, assistantMessage(answerId, { turnId: confirmation.turnId })],
       }));
       let result: RunResult;
+      // Whether the run streamed: refused before, the decision was not taken.
+      let streamed = false;
+      const onEvent = runEvents(answerId, update, {
+        name: confirmation.tool.name,
+        ...(editedArgs !== undefined ? { editedArgs } : {}),
+      });
       try {
         result = await client.run(
           confirmation.conversationId,
@@ -1120,16 +1420,26 @@ export function useAssistantChat(
           },
           {
             signal,
-            onEvent: runEvents(answerId, update, {
-              name: confirmation.tool.name,
-              ...(editedArgs !== undefined ? { editedArgs } : {}),
-            }),
+            onEvent: (event) => {
+              streamed = true;
+              onEvent(event);
+            },
           },
         );
       } catch (error) {
-        // The agent refused the edit: the action still waits, for the user to
-        // correct the form.
-        if (error instanceof Error && "code" in error && error.code === "invalid_edited_arguments")
+        // The agent refused the edit, or refused the run for a while before it
+        // began, such as with the turns of the user at their limit, or could not
+        // be reached, by this page or by the relay: the action still waits, for
+        // the user to correct the form or decide again.
+        const passing =
+          error instanceof AssistantError &&
+          (error.status === 429 ||
+            error.status === 503 ||
+            error.code === "network_error" ||
+            error.code === "assistant_unreachable");
+        const editRefused =
+          error instanceof Error && "code" in error && error.code === "invalid_edited_arguments";
+        if (editRefused || (!streamed && !signal.aborted && passing))
           update((previous) => ({
             ...previous,
             confirmation,
@@ -1144,174 +1454,223 @@ export function useAssistantChat(
         throw error;
       }
       finish(result, confirmation.conversationId, answerId, update);
-      if (result.outcome === "success") ended = confirmation.conversationId;
+      if (result.outcome === "success") endedIn = confirmation.conversationId;
       return true;
     }).then((outcome) => {
-      if (outcome === true && ended !== null) setRelease({ conversationId: ended });
+      if (outcome === true && endedIn !== null) releaseIn(endedIn);
       return outcome;
     });
   };
 
+  // Sends in the conversation `key`, the one on display by default, such as its
+  // queued message once its run ended, whichever is on display then.
   // `queuedContext`, the context of a message queued: its page, the clock of
-  // now. `runModel`, the model of a message queued; else the one chosen.
+  // now. `runModel`, the model of a message queued; else the one chosen there.
   // `skill`, the name of a skill of the list, the agent loads first.
-  const send = (
+  const sendTo = (
+    key: string,
     prompt: string,
     queuedContext?: readonly InterfaceEntry[],
-    runModel: string | null = model,
+    runModel?: string | null,
     skill?: string,
   ) => {
-    if (!state.historyReady || state.confirmation !== null || prompt.trim() === "")
+    const thread = state.threads[key];
+    if (
+      thread === undefined ||
+      !thread.historyReady ||
+      thread.confirmation !== null ||
+      prompt.trim() === ""
+    )
       return undefined;
     retryCapabilities();
+    const turnModel = runModel === undefined ? modelOf(thread) : runModel;
     const context =
       queuedContext === undefined
         ? interfaceContext()
         : withClockOf(queuedContext, interfaceContext());
-    const current = state.conversation;
-    const held = current !== null ? heldMessages(state.messages) : [];
-    let ended: string | null = null;
-    return perform("turn", async ({ signal, update }) => {
-      // The prompt goes by the ID this page gives it, which the agent keeps.
-      const promptId = client.newId();
-      const answerId = `local:${String(++nextId.current)}`;
-      // The prompt stays in sight, even when creating the conversation fails.
-      update((previous) => ({
-        ...previous,
-        messages: [
-          ...previous.messages,
-          userMessage(promptId, prompt, {
-            createdAt: new Date().toISOString(),
-            ...(skill !== undefined ? { skill } : {}),
-          }),
-          assistantMessage(answerId),
-        ],
-      }));
-      let conversation = current;
-      if (conversation === null) {
-        const created = await client.createConversation({ signal });
-        conversation = created;
+    const current = thread.conversation;
+    const held = current !== null ? heldMessages(thread.messages) : [];
+    let endedIn: string | null = null;
+    return perform(
+      current !== null ? current.id : NEW,
+      "turn",
+      async ({ signal, update, rekey }) => {
+        // The prompt goes by the ID this page gives it, which the agent keeps.
+        const promptId = client.newId();
+        const answerId = `local:${String(++nextId.current)}`;
+        // The prompt stays in sight, even when creating the conversation fails.
         update((previous) => ({
           ...previous,
-          conversation: created,
-          conversations: [created, ...previous.conversations],
-          resumed: false,
+          messages: [
+            ...previous.messages,
+            userMessage(promptId, prompt, {
+              createdAt: new Date().toISOString(),
+              ...(skill !== undefined ? { skill } : {}),
+            }),
+            assistantMessage(answerId),
+          ],
         }));
-      }
-      if (signal.aborted) return undefined;
-      let result: RunResult;
-      try {
-        result = await client.run(
-          conversation.id,
-          {
-            prompt,
-            promptId,
-            held,
-            context,
-            ...(runModel !== null ? { model: runModel } : {}),
-            ...(skill !== undefined ? { skill } : {}),
-          },
-          { signal, onEvent: runEvents(answerId, update, undefined, skill) },
-        );
-      } catch (error) {
-        // An operation stopped, as by another identity, changes nothing more.
-        if (signal.aborted) throw error;
-        // The agent no longer offers the model: refused before the run, the
-        // choice kept is forgotten if it was that model, the default model is
-        // chosen if that model was the one chosen, as a message queued with
-        // another model leaves the choice of the user as it is, and the list
-        // is read again. The prompt goes to the queue, without its model, with
-        // the page it was asked from, for the user to send it again; a message
-        // queued meanwhile is not replaced: the prompt then stays in the
-        // thread, failed.
-        // The skill is no longer served to the user, or was refused: the list
-        // is read again, its step told failed, an agent of before telling no
-        // error of its own tools; the prompt stays failed in the thread, and
-        // its words go to the queue, without the skill, for the user to send
-        // them again.
-        if (
-          error instanceof AssistantError &&
-          (error.code === "skill_unavailable" || error.code === "invalid_skill")
-        ) {
-          readSkillsAgain();
+        let conversation = current;
+        if (conversation === null) {
+          const created = await client.createConversation({ signal });
+          conversation = created;
           update((previous) => ({
             ...previous,
-            messages: previous.messages.map((message) =>
-              message.id !== answerId
-                ? message
-                : {
-                    ...message,
-                    steps: message.steps.map((step) =>
-                      step.tool === "load_skill" && step.status === "completed"
-                        ? { ...step, status: "failed" as const }
-                        : step,
-                    ),
-                  },
-            ),
+            conversation: created,
+            conversations: [created, ...previous.conversations],
+            resumed: false,
+            fresh: true,
           }));
-          const words = wordsOf(prompt, skill);
-          if (words.trim() !== "" && queuedRef.current === null)
-            setQueued({
-              conversationId: conversation.id,
-              text: words,
-              context,
-              ...(runModel !== null ? { model: runModel } : {}),
-            });
+          // The turn goes on under its conversation, the one not created yet free
+          // for another.
+          rekey(created.id);
         }
-        if (error instanceof AssistantError && error.code === "model_unknown") {
-          if (runModel !== null && kept === runModel) {
-            keepModelChoice(null);
-            setKept(null);
-          }
-          if (runModel === model)
-            setChoice({ identity, id: modelList?.find((item) => item.default)?.id ?? null });
-          readModelsAgain();
-          if (queuedRef.current === null) {
-            setQueued({
-              conversationId: conversation.id,
-              text: wordsOf(prompt, skill),
+        if (signal.aborted) return undefined;
+        let result: RunResult;
+        try {
+          result = await client.run(
+            conversation.id,
+            {
+              prompt,
+              promptId,
+              held,
               context,
+              ...(turnModel !== null ? { model: turnModel } : {}),
               ...(skill !== undefined ? { skill } : {}),
-            });
+            },
+            { signal, onEvent: runEvents(answerId, update, undefined, skill) },
+          );
+        } catch (error) {
+          // An operation stopped, as by another identity, changes nothing more.
+          if (signal.aborted) throw error;
+          // The agent no longer offers the model: refused before the run, the
+          // choice kept is forgotten if it was that model, the default model is
+          // chosen in the conversation if that model was the one chosen there, as
+          // a message queued with another model leaves the choice of the user as
+          // it is, and the list is read again. The prompt goes to the queue of its
+          // conversation, without its model, with the page it was asked from, for
+          // the user to send it again; a message queued meanwhile is not replaced:
+          // the prompt then stays in the thread, failed.
+          // The skill is no longer served to the user, or was refused: the list
+          // is read again, its step told failed, an agent of before telling no
+          // error of its own tools; the prompt stays failed in the thread, and
+          // its words go to the queue of its conversation, without the skill, for
+          // the user to send them again.
+          if (
+            error instanceof AssistantError &&
+            (error.code === "skill_unavailable" || error.code === "invalid_skill")
+          ) {
+            readSkillsAgain();
+            const words = wordsOf(prompt, skill);
             update((previous) => ({
               ...previous,
-              messages: previous.messages.filter(
-                (message) => message.id !== promptId && message.id !== answerId,
+              messages: previous.messages.map((message) =>
+                message.id !== answerId
+                  ? message
+                  : {
+                      ...message,
+                      steps: message.steps.map((step) =>
+                        step.tool === "load_skill" && step.status === "completed"
+                          ? { ...step, status: "failed" as const }
+                          : step,
+                      ),
+                    },
               ),
+              ...(words.trim() !== "" && previous.queued === null
+                ? {
+                    queued: {
+                      text: words,
+                      context,
+                      ...(turnModel !== null ? { model: turnModel } : {}),
+                    },
+                  }
+                : {}),
             }));
           }
+          // The turns of the user run as many as the agent allows: the prompt goes
+          // back to the queue of its conversation, to be sent again, unless a
+          // message is queued there already.
+          if (error instanceof AssistantError && error.code === "too_many_user_requests")
+            update((previous) =>
+              previous.queued !== null
+                ? previous
+                : {
+                    ...previous,
+                    queued: {
+                      text: wordsOf(prompt, skill),
+                      context,
+                      ...(turnModel !== null ? { model: turnModel } : {}),
+                      ...(skill !== undefined ? { skill } : {}),
+                    },
+                    messages: previous.messages.filter(
+                      (message) => message.id !== promptId && message.id !== answerId,
+                    ),
+                  },
+            );
+          if (error instanceof AssistantError && error.code === "model_unknown") {
+            if (turnModel !== null && kept === turnModel) {
+              keepModelChoice(null);
+              setKept(null);
+            }
+            const fallback = modelList?.find((item) => item.default)?.id ?? null;
+            readModelsAgain();
+            update((previous) => ({
+              ...previous,
+              ...(turnModel === modelOf(previous) ? { modelId: fallback } : {}),
+              ...(previous.queued !== null
+                ? {}
+                : {
+                    queued: {
+                      text: wordsOf(prompt, skill),
+                      context,
+                      ...(skill !== undefined ? { skill } : {}),
+                    },
+                    messages: previous.messages.filter(
+                      (message) => message.id !== promptId && message.id !== answerId,
+                    ),
+                  }),
+            }));
+          }
+          throw error;
         }
-        throw error;
-      }
-      finish(result, conversation.id, answerId, update);
-      if (result.outcome === "interrupt") return true;
-      ended = conversation.id;
-      // The agent titles a conversation after its first completed turn: read it
-      // back, so that the list does not keep an untitled entry.
-      if (conversation.title === "" && !signal.aborted) {
-        try {
-          const titled = (await client.getConversation(conversation.id, { signal })).conversation;
-          update((previous) => ({
-            ...previous,
-            conversation: previous.conversation?.id === titled.id ? titled : previous.conversation,
-            conversations: previous.conversations.map((item) =>
-              item.id === titled.id ? titled : item,
-            ),
-          }));
-        } catch {
-          // The title is cosmetic: the turn itself succeeded.
+        finish(result, conversation.id, answerId, update);
+        if (result.outcome === "interrupt") return true;
+        endedIn = conversation.id;
+        // The agent titles a conversation after its first completed turn: read it
+        // back, so that the list does not keep an untitled entry.
+        if (conversation.title === "" && !signal.aborted) {
+          try {
+            const titled = (await client.getConversation(conversation.id, { signal })).conversation;
+            update((previous) => ({
+              ...previous,
+              conversation:
+                previous.conversation?.id === titled.id ? titled : previous.conversation,
+              conversations: previous.conversations.map((item) =>
+                item.id === titled.id ? titled : item,
+              ),
+            }));
+          } catch {
+            // The title is cosmetic: the turn itself succeeded.
+          }
         }
-      }
-      return true;
-    }).then((outcome) => {
-      if (outcome === true && ended !== null) setRelease({ conversationId: ended });
+        return true;
+      },
+    ).then((outcome) => {
+      if (outcome === true && endedIn !== null) releaseIn(endedIn);
       return outcome;
     });
   };
+  const send = (
+    prompt: string,
+    queuedContext?: readonly InterfaceEntry[],
+    runModel?: string | null,
+    skill?: string,
+  ) => sendTo(state.selected, prompt, queuedContext, runModel, skill);
 
   /**
-   * Queues a message, its text the user's words as typed, none for a skill asked
-   * alone, the skill kept apart; false for one empty or too long.
+   * Queues a message in the conversation shown, its text the user's words as
+   * typed, none for a skill asked alone, the skill kept apart; false for one
+   * empty or too long.
    */
   const queue = (text: string, skill?: string) => {
     if (
@@ -1321,46 +1680,56 @@ export function useAssistantChat(
       return false;
     // The page it is asked from, the model chosen and the skill asked go with
     // it, whatever page is shown, and model chosen, once it goes.
-    setQueued({
-      conversationId: state.conversation?.id ?? null,
+    const item = {
       text,
       context: interfaceContext(),
       ...(model !== null ? { model } : {}),
       ...(skill !== undefined ? { skill } : {}),
-    });
+    };
+    setState((previous) =>
+      changeThread(previous, previous.selected, (view) => ({ ...view, queued: item })),
+    );
     return true;
   };
   const unqueue = () => {
-    setQueued(null);
+    setState((previous) =>
+      changeThread(previous, previous.selected, (view) => ({ ...view, queued: null }), false),
+    );
   };
   /**
    * Takes the queued text back, such as into the message box: it leaves the queue,
    * and its context with it. Sent from the box, it goes with the page shown then.
    */
   const takeQueued = () => {
-    const text = queuedRef.current?.text ?? null;
-    setQueued(null);
+    const text = shown.queued?.text ?? null;
+    unqueue();
     return text;
   };
 
-  // Once the run that released it is over and rendered, the queued message
-  // goes, from a state up to date, if it belongs to that conversation and nothing
-  // else waits. Should another operation start before this effect runs, the
-  // release waits for it, and the message goes once it is over.
+  // Once the run that released it is over and rendered, the queued message of
+  // its conversation goes, from a state up to date, if nothing else waits there,
+  // whichever conversation is on display. Should another operation of it start
+  // before this effect runs, the release waits for it.
   useEffect(() => {
-    if (release === null || state.pending !== "" || active.current !== null) return;
-    setRelease(null);
-    const item = queuedRef.current;
-    const conversationId = state.conversation?.id;
-    if (item === null || state.confirmation !== null || conversationId !== release.conversationId)
-      return;
-    if (item.conversationId !== null && item.conversationId !== conversationId) return;
-    setQueued(null);
-    void send(promptOf(item.text, item.skill), item.context, item.model, item.skill);
-    // The release and the end of the operation only: send reads the state of
-    // this render, which is up to date then.
+    if (releases.length === 0) return;
+    const id = releases.find(
+      (held) => !active.current.has(held) && (state.threads[held]?.pending ?? "") === "",
+    );
+    if (id === undefined) return;
+    setReleases((previous) => previous.filter((held) => held !== id));
+    const thread = state.threads[id];
+    const item = thread?.queued ?? null;
+    if (thread === undefined || item === null || thread.confirmation !== null) return;
+    const sent = sendTo(id, promptOf(item.text, item.skill), item.context, item.model, item.skill);
+    // The message leaves the queue once it goes: refused by its thread, it waits.
+    if (sent !== undefined)
+      setState((previous) =>
+        changeThread(previous, id, (view) => ({ ...view, queued: null }), false),
+      );
+    // The releases and the threads only: sendTo reads the state of this render,
+    // which is up to date then.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [release, state.pending]);
+  }, [releases, state.threads]);
 
   /**
    * Asks what the call waiting would do with the arguments the user edited:
@@ -1368,10 +1737,10 @@ export function useAssistantChat(
    * preview is of the edit. A refused edit leaves the confirmation as it was.
    */
   const previewAgain = (editedArgs: Args) => {
-    const confirmation = state.confirmation;
+    const confirmation = shown.confirmation;
     if (confirmation === null || !confirmation.editable) return undefined;
-    const held = heldMessages(state.messages);
-    return perform("previewing", async ({ signal, update }) => {
+    const held = heldMessages(shown.messages);
+    return perform(confirmation.conversationId, "previewing", async ({ signal, update }) => {
       const result = await client.run(
         confirmation.conversationId,
         {
@@ -1398,15 +1767,70 @@ export function useAssistantChat(
     });
   };
 
+  /** Stops the operation of the conversation on display, its turn: the others go on. */
   const stop = () => {
-    if (active.current === null) return;
-    active.current.controller.abort();
-    setState((previous) => ({ ...previous, notice: "stopping" }));
+    const operation =
+      active.current.get(state.selected) ??
+      // The latest born under the view.
+      [...active.current.values()]
+        .reverse()
+        .find((running) => running.origin === state.selected && running.key !== running.origin);
+    if (operation === undefined) return;
+    operation.controller.abort();
+    const at = operation.key;
+    setState((previous) =>
+      changeThread(previous, at, (view) => ({ ...view, notice: "stopping" }), false),
+    );
   };
 
+  // What runs or waits in each conversation, by its ID: the list tells it.
+  const activity: Record<string, "answering" | "waiting"> = {};
+  for (const [key, thread] of Object.entries(state.threads)) {
+    if (key === NEW || key === LIST) continue;
+    if (thread.pending === "turn" || thread.pending === "confirming") activity[key] = "answering";
+    else if (thread.confirmation !== null) activity[key] = "waiting";
+  }
+  const newPending = state.threads[NEW]?.pending ?? "";
+  const anyAnswering =
+    Object.values(activity).includes("answering") ||
+    newPending === "turn" ||
+    newPending === "confirming";
+  const anyWaiting = Object.values(activity).includes("waiting");
+  // The list read, told with the conversation on display.
+  const list = state.threads[LIST];
+  const listPending: Pending = list?.pending ?? "";
+  const listError: unknown = list?.error ?? null;
+  /** The operation and the error of a conversation, such as one being deleted. */
+  const threadOf = (id: string) => {
+    const thread = state.threads[id];
+    return { pending: thread?.pending ?? "", error: thread?.error ?? null };
+  };
+  const queued: Queued | null =
+    shown.queued === null
+      ? null
+      : { conversationId: shown.conversation?.id ?? null, ...shown.queued };
+
   return {
-    ...state,
+    conversations: state.conversations,
+    conversation: shown.conversation,
+    messages: shown.messages,
+    resumed: shown.resumed,
+    historyReady: shown.historyReady,
+    historyCursor: shown.historyCursor,
+    partial: shown.partial,
+    pending: shown.pending !== "" ? shown.pending : listPending,
+    error: shown.error ?? listError,
+    notice: shown.notice,
+    confirmation: shown.confirmation,
+    ratings: shown.ratings,
+    fresh: shown.fresh,
     queued,
+    activity,
+    anyAnswering,
+    anyWaiting,
+    ended,
+    listPending,
+    threadOf,
     startConversation,
     resumeConversation,
     renameConversation,

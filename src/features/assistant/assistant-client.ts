@@ -1374,7 +1374,8 @@ const refuseRun: Refusal = (status, code) => {
     code === "invalid_skill" ||
     code === "invalid_edited_arguments" ||
     code === "confirmation_not_pending" ||
-    code === "confirmation_expired"
+    code === "confirmation_expired" ||
+    code === "too_many_user_requests"
   )
     return code;
   if (status === 404 && code !== "conversation_not_found" && !RELAY_CODES.has(code))

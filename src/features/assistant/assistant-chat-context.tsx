@@ -113,14 +113,20 @@ export function AssistantChatProvider({
     };
   }, []);
 
-  const answering = chat.pending === "turn" || chat.pending === "confirming";
-  const waiting = chat.confirmation !== null;
+  // Whether a turn runs, or an action waits, in any conversation: what the menu,
+  // the folded dock and the title of the tab tell. The conversation on display
+  // holds a question a link asks.
+  const answering = chat.anyAnswering;
+  const waiting = chat.anyWaiting;
+  const answeringShown = chat.pending === "turn" || chat.pending === "confirming";
+  const waitingShown = chat.confirmation !== null;
 
-  // A question asked while a turn runs, or an action waits, is dropped, and the
+  // A question asked while a turn runs, or an action waits, in the conversation
+  // on display, is dropped, and the
   // view says so, rather than replace later, at the end of the turn, what the
   // user reads or types. Else it waits for the view on display.
   const blocked = useRef(false);
-  blocked.current = answering || waiting;
+  blocked.current = answeringShown || waitingShown;
   const ask = useCallback((text: string) => {
     if (blocked.current) {
       setPrompt(null);
@@ -137,11 +143,11 @@ export function AssistantChatProvider({
     setPromptDropped(false);
   }, []);
 
-  // Another conversation on display: the message box starts from the message
-  // queued, given back, or empty. The conversation the first turn creates is the
-  // one on display: what the user types meanwhile stays. One being resumed passes
-  // through none, its history not read: only the one it goes to counts. At the
-  // commit, before any click on what the view shows.
+  // Another conversation on display: the message box starts empty, each
+  // conversation keeping its message queued. The conversation the first turn
+  // creates is the one on display: what the user types meanwhile stays. One being
+  // resumed passes through none, its history not read: only the one it goes to
+  // counts. At the commit, before any click on what the view shows.
   const shownConversation = useRef<string | null>(null);
   const conversationKey = chat.conversation?.id ?? "";
   useLayoutEffect(() => {
@@ -149,11 +155,9 @@ export function AssistantChatProvider({
     const previous = shownConversation.current;
     if (previous === conversationKey) return;
     shownConversation.current = conversationKey;
-    if (chat.pending === "turn" && previous === "") return;
-    const skill = chat.queued?.skill ?? null;
-    setDraft(chat.takeQueued() ?? "");
-    setDraftSkill(skill);
-    // The conversation shown only: the queue is read when it changes.
+    if (chat.pending === "turn" && chat.fresh && previous === "") return;
+    setDraft("");
+    setDraftSkill(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationKey, chat.pending, chat.historyReady]);
 
@@ -162,8 +166,9 @@ export function AssistantChatProvider({
   // kept: one stopped by another identity is not the new one's to see. The tab
   // hidden meanwhile says it in its title, the view shown or not.
   const tab = useTabNotice(t);
-  const turnError = useRef(chat.error);
-  turnError.current = chat.error;
+  // Whether a turn failed since no turn ran, in whichever conversation.
+  const turnFailed = useRef(chat.ended.failed);
+  turnFailed.current = chat.ended.failed;
   const waitingNow = useRef(waiting);
   waitingNow.current = waiting;
   const viewingNow = useRef(viewing);
@@ -184,8 +189,8 @@ export function AssistantChatProvider({
     const endedHere = answeringFor.current === identity;
     answeringFor.current = null;
     if (!endedHere) return;
-    // Failed when the chat tells an error: an answer stopped tells none.
-    const failedTurn = turnError.current !== null;
+    // Failed when a turn ended on an error: an answer stopped tells none.
+    const failedTurn = turnFailed.current;
     if (!viewing) {
       setEnded(true);
       setEndedFailed(failedTurn);

@@ -168,7 +168,8 @@ describe("the message queued while the assistant answers", () => {
     expect(client.run).toHaveBeenCalledTimes(1);
   });
 
-  test("stays after a stop, sent again on demand, and comes back into the box of another conversation", async () => {
+  test("stays after a stop, sent again on demand, and stays with its conversation when another opens", async () => {
+    client.createConversation.mockResolvedValue({ id: "new", title: "First diagnostic" });
     await start();
     type("Second");
     fireEvent.click(queueButton());
@@ -189,8 +190,17 @@ describe("the message queued while the assistant answers", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Previous diagnostic" })).toBeEnabled();
     });
-    expect(box()).toHaveValue("Second");
+    // The other conversation opens with an empty box: the message queued is not
+    // one of its own.
+    expect(box()).toHaveValue("");
     expect(queued()).toBeNull();
+    // Back to its conversation, it waits there still, to be sent again.
+    fireEvent.click(screen.getByRole("button", { name: "First diagnostic" }));
+    await waitFor(() => {
+      expect(within(queued()!).getByRole("button", { name: "Send again" })).toBeEnabled();
+    });
+    expect(queued()).toHaveTextContent("Second");
+    expect(client.run).toHaveBeenCalledTimes(1);
   });
 
   test("sends the queued message again when the user asks, after a stop, with its page", async () => {

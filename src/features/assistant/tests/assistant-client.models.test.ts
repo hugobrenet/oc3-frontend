@@ -110,6 +110,15 @@ describe("the models of the client", () => {
     ).rejects.toMatchObject({ code: "model_unknown", status: 400 });
   });
 
+  it("tells a run refused at the limit of the user's turns by its code", async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ error: { code: "too_many_user_requests", message: "raw" } }, { status: 429 }),
+    );
+    await expect(
+      client.run(GOLDEN_THREAD, { prompt: "hi", promptId: "u-1" }),
+    ).rejects.toMatchObject({ code: "too_many_user_requests", status: 429 });
+  });
+
   it("reads the model of a turn on its last answer of the history", async () => {
     const page = (extra: Record<string, unknown>) => ({
       messages: [

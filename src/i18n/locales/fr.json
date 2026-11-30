@@ -4538,6 +4538,8 @@
       "search": "Rechercher une conversation",
       "noMatch": "Aucune conversation ne correspond.",
       "delete": "Supprimer la conversation {{title}}",
+      "running": "Tour en cours",
+      "waiting": "Action en attente de votre décision",
       "groups": {
         "today": "Aujourd'hui",
         "yesterday": "Hier",
@@ -4798,6 +4800,7 @@
       "unknown": "La demande à l'assistant a échoué. Elle n'a pas été relancée.",
       "refused": "L'assistant a refusé la demande.",
       "codes": {
+        "too_many_user_requests": "Vos autres conversations font déjà tourner autant de tours que l'assistant le permet : attendez la fin de l'un d'eux, puis réessayez.",
         "assistant_disabled": "L'assistant IA n'est pas configuré sur ce collector.",
         "assistant_token_unavailable": "Votre session d'authentification unique ne détient plus de jeton d'accès : déconnectez-vous puis reconnectez-vous.",
         "assistant_forbidden": "L'assistant n'est pas utilisable pendant l'usurpation d'un autre utilisateur.",

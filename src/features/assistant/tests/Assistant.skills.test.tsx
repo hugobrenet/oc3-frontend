@@ -427,7 +427,7 @@ describe("the skills of the assistant, asked with /", () => {
     expect(tag("node-maintenance")).toBeNull();
   });
 
-  test("a message queued, its turn stopped, comes back with its skill in another conversation", async () => {
+  test("a message queued, its turn stopped, stays with its skill in its conversation", async () => {
     client = fakeClient([{ id: "existing", title: "Previous diagnostic" }]);
     client.getCapabilities.mockResolvedValue({ feedback: false, models: false, skills: true });
     client.listSkills.mockResolvedValue(skills);
@@ -454,11 +454,21 @@ describe("the skills of the assistant, asked with /", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Send again" })).toBeInTheDocument();
     });
+    // Another conversation opens with an empty box; back to its own, the
+    // message waits there with its skill.
     fireEvent.click(screen.getByRole("button", { name: "Previous diagnostic" }));
     await waitFor(() => {
-      expect(box()).toHaveValue("on n1");
+      expect(screen.getByRole("heading", { name: "Previous diagnostic" })).toBeInTheDocument();
     });
-    expect(tag("node-maintenance")).toBeInTheDocument();
+    expect(box()).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "New diagnostic" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Send again" })).toBeInTheDocument();
+    });
+    const chip = screen.getByRole("button", { name: "Send again" }).closest("[role=group]");
+    expect(chip).toHaveTextContent("/node-maintenance");
+    expect(chip).toHaveTextContent("on n1");
   });
 
   /** The page of the assistant in the provider of the application, for an identity to change. */
